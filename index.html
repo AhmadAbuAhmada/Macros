@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>RoomOS Grand Piano</title>
+<style>
+:root{--bg:#0e0f13;--panel:#181a21;--accent:#8b5cf6;--accent2:#22d3ee;--text:#e5e7eb;--muted:#9ca3af}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden;touch-action:none}
+body{display:flex;flex-direction:column}
+#toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid #2a2d38}
+h1{font-size:18px;font-weight:700;margin-right:6px;background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.group{display:flex;align-items:center;gap:6px;padding:4px 8px;background:#20232c;border-radius:10px}
+.group label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+button,select{font:inherit;font-size:15px;color:var(--text);background:#2b2f3b;border:1px solid #3a3f4e;border-radius:8px;padding:6px 12px;min-height:40px}
+button.on{background:var(--accent);border-color:var(--accent)}
+button.rec.on{background:#ef4444;border-color:#ef4444}
+button.beat{background:var(--accent2);border-color:var(--accent2);color:#000}
+input[type=range]{width:100px;accent-color:var(--accent)}
+.val{min-width:32px;text-align:center;font-variant-numeric:tabular-nums}
+#viz{width:100%;height:80px;display:block;background:#0b0c10}
+#pianoWrap{flex:1;display:flex;padding:0 8px 8px}
+#piano{position:relative;flex:1;display:flex;touch-action:none}
+.white{flex:1;position:relative;background:linear-gradient(#fff,#f2f2f2 85%,#d9d9d9);border:1px solid #888;border-top:none;border-radius:0 0 8px 8px;margin:0 1px;display:flex;align-items:flex-end;justify-content:center;padding-bottom:12px;color:#666;font-size:13px}
+.white.active{background:linear-gradient(#ede9fe,#c4b5fd)}
+.black{position:absolute;top:0;height:62%;background:linear-gradient(#3a3a3a,#000);border-radius:0 0 6px 6px;z-index:2;box-shadow:0 3px 5px rgba(0,0,0,.6);display:flex;align-items:flex-end;justify-content:center;padding-bottom:8px;color:#aaa;font-size:10px}
+.black.active{background:linear-gradient(#7c3aed,#4c1d95)}
+.hide-labels .lbl{display:none}
+#overlay{position:fixed;inset:0;background:rgba(0,0,0,.88);display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;z-index:10;font-size:30px}
+#overlay small{font-size:16px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div id="overlay"><div>🎹 Tap anywhere to start</div><small>Audio is enabled after the first touch</small></div>
+
+<div id="toolbar">
+  <h1>Grand Piano</h1>
+  <div class="group"><label>Sound</label><select id="instrument"></select></div>
+  <div class="group"><label>Octave</label><button id="octDown">−</button><span class="val" id="octVal"></span><button id="octUp">+</button></div>
+  <div class="group"><label>Transpose</label><button id="trDown">−</button><span class="val" id="trVal">0</span><button id="trUp">+</button></div>
+  <div class="group"><label>Keys</label>
+    <select id="keys"><option>25</option><option>37</option><option>49</option><option>61</option></select></div>
+  <div class="group"><label>Chord</label>
+    <select id="chord">
+      <option value="off">Off</option><option value="maj">Major</option><option value="min">Minor</option>
+      <option value="7">7th</option><option value="maj7">Maj7</option><option value="m7">Min7</option>
+      <option value="power">Power</option><option value="oct">Octave</option>
+    </select></div>
+  <div class="group"><button id="sustain">Sustain</button><button id="labels">Labels</button></div>
+  <div class="group"><button id="rec" class="rec">● Rec</button><button id="play">▶ Play</button><button id="clear">✕</button></div>
+  <div class="group"><button id="metro">Metronome</button><input type="range" id="bpm" min="40" max="220" value="100"><span class="val" id="bpmVal">100</span></div>
+  <div class="group"><label>Vol</label><input type="range" id="vol" min="0" max="100"></div>
+  <div class="group"><label>Reverb</label><input type="range" id="rev" min="0" max="100"></div>
+</div>
+
+<canvas id="viz"></canvas>
+<div id="pianoWrap"><div id="piano"></div></div>
+
+<script>
+/* ======================= CONSTANTS ======================= */
+const $ = id => document.getElementById(id);
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const IS_BLACK = [0,1,0,1,0,0,1,0,1,0,0,0].map(Boolean);
+const KEYMAP = "awsedftgyhujkolp;'";
+const MAX_VOICES = 48;
+const CHORDS = { off:[0], maj:[0,4,7], min:[0,3,7], '7':[0,4,7,10], maj7:[0,4,7,11], m7:[0,3,7,10], power:[0,7,12], oct:[0,12] };
+
+/* Instruments: partials = [frequency ratio, amplitude, detune cents] */
+const INSTRUMENTS = {
+  piano:{ name:'Grand Piano', wave:'sine', partials:[[1,1],[2,.55],[3,.3],[4,.18],[5,.1],[6,.07],[7,.04],[8,.03]],
+    attack:.003, sustain:0, decay:f=>Math.max(.8,5-Math.log2(f/55)*.75), release:.35, inharm:.00035,
+    bright:9, filterDecay:1.2, hammer:.25, randDetune:3, partialDecay:true, gain:.42 },
+  epiano:{ name:'Electric Piano', wave:'sine', partials:[[1,1],[2,.25],[4,.08],[14,.05]],
+    attack:.002, sustain:0, decay:f=>Math.max(.6,3.5-Math.log2(f/55)*.5), release:.3,
+    bright:6, filterDecay:.6, partialDecay:true, tremolo:{rate:5,depth:.15}, gain:.5 },
+  organ:{ name:'Organ', wave:'sine', partials:[[.5,.6],[1,1],[2,.7],[3,.45],[4,.35],[6,.2],[8,.15]],
+    attack:.015, sustain:1, decay:.1, release:.08, bright:14, vibrato:{rate:6.5,depth:6}, gain:.2 },
+  harpsichord:{ name:'Harpsichord', wave:'sawtooth', partials:[[1,1],[2,.3]],
+    attack:.001, sustain:0, decay:f=>Math.max(.4,2.2-Math.log2(f/55)*.3), release:.15,
+    bright:12, filterDecay:.25, hammer:.15, gain:.18 },
+  strings:{ name:'String Ensemble', wave:'sawtooth', partials:[[1,1,0],[1,.7,9],[1,.7,-9],[2,.2,0]],
+    attack:.35, sustain:.85, decay:.5, release:.9, bright:5, vibrato:{rate:5.2,depth:7}, gain:.11 },
+  synth:{ name:'Analog Synth', wave:'sawtooth', partials:[[1,1,0],[1,.8,12],[.5,.5,0]],
+    attack:.01, sustain:.6, decay:.4, release:.35, bright:4, filterDecay:.5, gain:.14 },
+  bells:{ name:'Crystal Bells', wave:'sine', partials:[[1,1],[2.76,.5],[5.4,.3],[8.93,.15]],
+    attack:.002, sustain:0, decay:4, release:1, bright:20, partialDecay:true, gain:.33 }
+};
+
+/* ======================= STATE ======================= */
+const params = new URLSearchParams(location.search);
+const saved = JSON.parse(localStorage.getItem('piano.settings') || '{}');
+const clampInt = (v,min,max,d) => { const n = parseInt(v,10); return isNaN(n) ? d : Math.min(max,Math.max(min,n)); };
+const state = {
+  instrument: saved.instrument || (INSTRUMENTS[params.get('instrument')] ? params.get('instrument') : 'piano'),
+  keys: saved.keys || ([25,37,49,61].includes(+params.get('keys')) ? +params.get('keys') : 37),
+  octave: saved.octave ?? clampInt(params.get('octave'),1,6,3),
+  volume: saved.volume ?? .8, reverb: saved.reverb ?? .25, labels: saved.labels ?? true,
+  transpose:0, sustain:false, chord:'off', bpm:100
+};
+const saveSettings = () => localStorage.setItem('piano.settings', JSON.stringify({
+  instrument:state.instrument, keys:state.keys, octave:state.octave,
+  volume:state.volume, reverb:state.reverb, labels:state.labels }));
+
+let ctx, master, bus, dry, wet, analyser, noiseBuf, vizData;
+const voices = new Map(), holdCount = new Map(), sustained = new Set();
+const keyEls = new Map(), pointers = new Map(), kbNotes = new Map();
+let recording = JSON.parse(localStorage.getItem('piano.recording') || '[]');
+let isRecording = false, recStart = 0, playing = false, playTimers = [];
+let metroTimer = null, nextTick = 0, beat = 0;
+
+/* ======================= AUDIO ENGINE ======================= */
+function initAudio(){
+  if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  master = ctx.createGain(); bus = ctx.createGain(); dry = ctx.createGain(); wet = ctx.createGain();
+  const comp = ctx.createDynamicsCompressor(); comp.threshold.value = -14; comp.ratio.value = 4;
+  const verb = ctx.createConvolver(); verb.buffer = makeImpulse(2.8, 2.6);
+  analyser = ctx.createAnalyser(); analyser.fftSize = 2048; vizData = new Uint8Array(analyser.fftSize);
+  bus.connect(dry); bus.connect(verb); verb.connect(wet);
+  dry.connect(master); wet.connect(master);
+  master.connect(comp); comp.connect(analyser); analyser.connect(ctx.destination);
+  noiseBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * .1), ctx.sampleRate);
+  const nd = noiseBuf.getChannelData(0); for (let i=0;i<nd.length;i++) nd[i] = Math.random()*2-1;
+  applyMix();
+}
+function makeImpulse(sec, decay){
+  const rate = ctx.sampleRate, len = Math.floor(rate*sec), buf = ctx.createBuffer(2,len,rate);
+  for (let c=0;c<2;c++){ const d = buf.getChannelData(c);
+    for (let i=0;i<len;i++) d[i] = (Math.random()*2-1) * Math.pow(1-i/len, decay); }
+  return buf;
+}
+function applyMix(){
+  if (!ctx) return; const t = ctx.currentTime;
+  master.gain.setTargetAtTime(state.volume, t, .02);
+  wet.gain.setTargetAtTime(state.reverb*1.2, t, .02);
+  dry.gain.setTargetAtTime(1 - state.reverb*.5, t, .02);
+}
+const decayOf = (inst,f) => typeof inst.decay === 'function' ? inst.decay(f) : inst.decay;
+
+function startVoice(midi, vel){
+  initAudio();
+  if (voices.has(midi)) { releaseVoice(voices.get(midi), true); voices.delete(midi); }
+  sustained.delete(midi);
+  if (voices.size >= MAX_VOICES) { const [k,v] = voices.entries().next().value; releaseVoice(v,true); voices.delete(k); }
+
+  const inst = INSTRUMENTS[state.instrument], t = ctx.currentTime;
+  const f = 440 * Math.pow(2, (midi-69)/12), dec = decayOf(inst,f), nodes = [];
+  const out = ctx.createGain(), trem = ctx.createGain(), filter = ctx.createBiquadFilter();
+  filter.type = 'lowpass'; filter.Q.value = .7;
+  filter.frequency.setValueAtTime(Math.min(16000, f*inst.bright*(.6+.8*vel)), t);
+  if (inst.filterDecay) filter.frequency.setTargetAtTime(Math.max(f*2,300), t, inst.filterDecay/3);
+  filter.connect(trem); trem.connect(out); out.connect(bus);
+
+  let vib = null;
+  if (inst.vibrato){ const lfo = ctx.createOscillator(); vib = ctx.createGain();
+    lfo.frequency.value = inst.vibrato.rate; vib.gain.value = inst.vibrato.depth; lfo.connect(vib); lfo.start(t); nodes.push(lfo); }
+  if (inst.tremolo){ const lfo = ctx.createOscillator(), tg = ctx.createGain();
+    lfo.frequency.value = inst.tremolo.rate; tg.gain.value = inst.tremolo.depth; lfo.connect(tg); tg.connect(trem.gain); lfo.start(t); nodes.push(lfo); }
+
+  inst.partials.forEach(([ratio, amp, cents=0]) => {
+    const fr = f * ratio * Math.sqrt(1 + (inst.inharm||0) * ratio * ratio);
+    if (fr >= ctx.sampleRate/2) return;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = inst.wave; o.frequency.value = fr;
+    o.detune.value = cents + (inst.randDetune ? (Math.random()-.5)*inst.randDetune : 0);
+    if (vib) vib.connect(o.detune);
+    g.gain.setValueAtTime(amp, t);
+    if (inst.partialDecay) g.gain.setTargetAtTime(0, t+inst.attack, dec/(2.5*(1+(ratio-1)*.5)));
+    o.connect(g); g.connect(filter); o.start(t); nodes.push(o);
+  });
+
+  if (inst.hammer){
+    const n = ctx.createBufferSource(), bp = ctx.createBiquadFilter(), ng = ctx.createGain();
+    n.buffer = noiseBuf; bp.type = 'bandpass'; bp.frequency.value = Math.min(8000, f*3); bp.Q.value = 1.5;
+    ng.gain.setValueAtTime(inst.hammer*vel, t); ng.gain.exponentialRampToValueAtTime(.0001, t+.04);
+    n.connect(bp); bp.connect(ng); ng.connect(bus); n.start(t); n.stop(t+.06);
+  }
+
+  const peak = inst.gain * (.25 + .75*vel);
+  out.gain.setValueAtTime(.0001, t);
+  out.gain.linearRampToValueAtTime(peak, t+inst.attack);
+  out.gain.setTargetAtTime(peak*inst.sustain, t+inst.attack, inst.sustain > 0 ? dec/3 : dec/2.5);
+  voices.set(midi, { out, nodes, inst });
+}
+function releaseVoice(v, fast){
+  const t = ctx.currentTime, r = fast ? .03 : v.inst.release, g = v.out.gain;
+  if (g.cancelAndHoldAtTime) g.cancelAndHoldAtTime(t); else { g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); }
+  g.setTargetAtTime(0, t, r/3);
+  v.nodes.forEach(n => { try { n.stop(t + r*2 + .05); } catch(e){} });
+}
+function stopVoice(midi){ const v = voices.get(midi); if (v){ releaseVoice(v); voices.delete(midi); } }
+
+/* ======================= NOTE LOGIC ======================= */
+function press(n, vel){
+  if (n < 21 || n > 108) return;
+  const c = (holdCount.get(n)||0) + 1; holdCount.set(n, c);
+  if (c === 1){ startVoice(n, vel); setKeyActive(n, true); recordEvt('on', n, vel); }
+}
+function release(n){
+  if (n < 21 || n > 108 || !holdCount.has(n)) return;
+  const c = holdCount.get(n) - 1;
+  if (c > 0){ holdCount.set(n, c); return; }
+  holdCount.delete(n); setKeyActive(n, false); recordEvt('off', n);
+  if (state.sustain) sustained.add(n); else stopVoice(n);
+}
+function releaseAll(){
+  holdCount.clear(); pointers.clear(); kbNotes.clear(); sustained.clear();
+  if (ctx) voices.forEach(v => releaseVoice(v, true)); voices.clear();
+  keyEls.forEach(el => el.classList.remove('active'));
+}
+function setSustain(on){
+  state.sustain = on; $('sustain').classList.toggle('on', on);
+  if (!on){ sustained.forEach(n => { if (!holdCount.has(n)) stopVoice(n); }); sustained.clear(); }
+}
+const chordNotes = base => CHORDS[state.chord].map(i => base + i);
+function setKeyActive(n, on){ const el = keyEls.get(n - state.transpose); if (el) el.classList.toggle('active', on); }
+
+/* ======================= RECORD / PLAYBACK ======================= */
+function recordEvt(type, n, v){
+  if (isRecording && !playing) recording.push({ t: performance.now()-recStart, type, n, v });
+}
+function toggleRecord(){
+  if (isRecording){
+    isRecording = false; localStorage.setItem('piano.recording', JSON.stringify(recording));
+  } else { stopPlayback(); recording = []; recStart = performance.now(); isRecording = true; }
+  $('rec').classList.toggle('on', isRecording);
+}
+function playRecording(){
+  if (playing){ stopPlayback(); return; }
+  if (isRecording) toggleRecord();
+  if (!recording.length) return;
+  initAudio(); releaseAll(); playing = true;
+  $('play').classList.add('on'); $('play').textContent = '■ Stop';
+  recording.forEach(ev => playTimers.push(setTimeout(() =>
+    ev.type === 'on' ? press(ev.n, ev.v) : release(ev.n), ev.t)));
+  playTimers.push(setTimeout(stopPlayback, recording[recording.length-1].t + 400));
+}
+function stopPlayback(){
+  playTimers.forEach(clearTimeout); playTimers = [];
+  if (playing){ playing = false; releaseAll(); }
+  $('play').classList.remove('on'); $('play').textContent = '▶ Play';
+}
+
+/* ======================= METRONOME ======================= */
+function toggleMetro(){
+  if (metroTimer){ clearInterval(metroTimer); metroTimer = null; $('metro').classList.remove('on'); return; }
+  initAudio(); nextTick = ctx.currentTime + .05; beat = 0; $('metro').classList.add('on');
+  metroTimer = setInterval(() => {
+    while (nextTick < ctx.currentTime + .12){ click(nextTick, beat % 4 === 0); nextTick += 60/state.bpm; beat++; }
+  }, 25);
+}
+function click(t, accent){
+  const o = ctx.createOscillator(), g = ctx.createGain();
+  o.frequency.value = accent ? 1600 : 1000;
+  g.gain.setValueAtTime(.0001, t); g.gain.exponentialRampToValueAtTime(accent ? .5 : .3, t+.002);
+  g.gain.exponentialRampToValueAtTime(.0001, t+.06);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t+.08);
+  const delay = Math.max(0, (t - ctx.currentTime) * 1000);
+  setTimeout(() => { $('metro').classList.add('beat'); setTimeout(() => $('metro').classList.remove('beat'), 90); }, delay);
+}
+
+/* ======================= KEYBOARD UI ======================= */
+const piano = $('piano');
+function buildPiano(){
+  releaseAll(); piano.innerHTML = ''; keyEls.clear();
+  const start = 12 * (state.octave + 1);
+  let whites = 0; for (let i=0;i<state.keys;i++) if (!IS_BLACK[(start+i)%12]) whites++;
+  const w = 100 / whites; let wi = 0;
+  for (let i=0;i<state.keys;i++){
+    const m = start + i, el = document.createElement('div');
+    el.dataset.midi = m;
+    if (IS_BLACK[m%12]){
+      el.className = 'key black'; el.style.left = (wi*w - w*.32) + '%'; el.style.width = (w*.64) + '%';
+      el.innerHTML = `<span class="lbl">${NOTE_NAMES[m%12]}</span>`;
+    } else {
+      el.className = 'key white'; el.innerHTML = `<span class="lbl">${NOTE_NAMES[m%12]}${Math.floor(m/12)-1}</span>`; wi++;
+    }
+    piano.appendChild(el); keyEls.set(m, el);
+  }
+  $('octVal').textContent = state.octave;
+  document.body.classList.toggle('hide-labels', !state.labels);
+}
+const maxOctave = () => 8 - Math.ceil((state.keys - 1) / 12);
+
+function keyAt(x, y){ const el = document.elementFromPoint(x, y); return el && el.closest ? el.closest('.key') : null; }
+function handlePointer(e){
+  const el = keyAt(e.clientX, e.clientY), cur = pointers.get(e.pointerId);
+  const midi = el ? +el.dataset.midi : null;
+  if (cur && cur.key === midi) return;
+  if (cur) cur.notes.forEach(release);
+  if (midi === null){ pointers.set(e.pointerId, { key:null, notes:[] }); return; }
+  const r = el.getBoundingClientRect();
+  const vel = Math.min(1, Math.max(.3, (e.clientY - r.top) / r.height * 1.1)); // Lower on key = louder
+  const notes = chordNotes(midi + state.transpose);
+  notes.forEach(n => press(n, vel));
+  pointers.set(e.pointerId, { key:midi, notes });
+}
+function endPointer(e){ const cur = pointers.get(e.pointerId); if (cur){ cur.notes.forEach(release); pointers.delete(e.pointerId); } }
+
+piano.addEventListener('pointerdown', e => {
+  e.preventDefault(); initAudio();
+  try { piano.setPointerCapture(e.pointerId); } catch(_){}
+  handlePointer(e);
+});
+piano.addEventListener('pointermove', e => { if (pointers.has(e.pointerId)) handlePointer(e); });
+['pointerup','pointercancel','lostpointercapture'].forEach(t => piano.addEventListener(t, endPointer));
+
+/* USB / Bluetooth keyboard support (Space = sustain) */
+document.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (e.key === ' '){ e.preventDefault(); setSustain(true); return; }
+  const i = KEYMAP.indexOf(e.key.toLowerCase()); if (i < 0) return;
+  initAudio();
+  const notes = chordNotes(12*(state.octave+1) + i + state.transpose);
+  notes.forEach(n => press(n, .8)); kbNotes.set(e.key.toLowerCase(), notes);
+});
+document.addEventListener('keyup', e => {
+  if (e.key === ' '){ setSustain(false); return; }
+  const k = e.key.toLowerCase(), notes = kbNotes.get(k);
+  if (notes){ notes.forEach(release); kbNotes.delete(k); }
+});
+
+/* ======================= VISUALIZER ======================= */
+const viz = $('viz'), vctx = viz.getContext('2d');
+function draw(){
+  requestAnimationFrame(draw);
+  const dpr = window.devicePixelRatio || 1, W = viz.clientWidth*dpr, H = viz.clientHeight*dpr;
+  if (viz.width !== W || viz.height !== H){ viz.width = W; viz.height = H; }
+  vctx.fillStyle = '#0b0c10'; vctx.fillRect(0,0,W,H);
+  if (analyser){
+    analyser.getByteTimeDomainData(vizData);
+    const grad = vctx.createLinearGradient(0,0,W,0); grad.addColorStop(0,'#8b5cf6'); grad.addColorStop(1,'#22d3ee');
+    vctx.strokeStyle = grad; vctx.lineWidth = 2*dpr; vctx.beginPath();
+    for (let i=0;i<vizData.length;i++){
+      const x = i/vizData.length*W, y = (vizData[i]/255)*H;
+      i ? vctx.lineTo(x,y) : vctx.moveTo(x,y);
+    }
+    vctx.stroke();
+  }
+  const names = [...holdCount.keys()].sort((a,b)=>a-b).map(m => NOTE_NAMES[m%12] + (Math.floor(m/12)-1));
+  vctx.fillStyle = '#e5e7eb'; vctx.font = `${16*dpr}px system-ui`;
+  vctx.fillText(names.length ? names.join('  ') : INSTRUMENTS[state.instrument].name, 12*dpr, 24*dpr);
+  if (isRecording){ vctx.fillStyle = '#ef4444'; vctx.fillText('● REC', W - 80*dpr, 24*dpr); }
+}
+
+/* ======================= CONTROLS ======================= */
+Object.entries(INSTRUMENTS).forEach(([k,v]) => $('instrument').add(new Option(v.name, k)));
+$('instrument').value = state.instrument;
+$('keys').value = state.keys;
+$('vol').value = state.volume*100; $('rev').value = state.reverb*100;
+$('labels').classList.toggle('on', state.labels);
+
+$('instrument').onchange = e => { state.instrument = e.target.value; releaseAll(); saveSettings(); };
+$('keys').onchange = e => { state.keys = +e.target.value; state.octave = Math.min(state.octave, maxOctave()); buildPiano(); saveSettings(); };
+$('octDown').onclick = () => { if (state.octave > 1){ state.octave--; buildPiano(); saveSettings(); } };
+$('octUp').onclick = () => { if (state.octave < maxOctave()){ state.octave++; buildPiano(); saveSettings(); } };
+$('trDown').onclick = () => { if (state.transpose > -12){ releaseAll(); $('trVal').textContent = --state.transpose; } };
+$('trUp').onclick = () => { if (state.transpose < 12){ releaseAll(); $('trVal').textContent = ++state.transpose; } };
+$('chord').onchange = e => { state.chord = e.target.value; releaseAll(); };
+$('sustain').onclick = () => setSustain(!state.sustain);
+$('labels').onclick = () => { state.labels = !state.labels; $('labels').classList.toggle('on', state.labels);
+  document.body.classList.toggle('hide-labels', !state.labels); saveSettings(); };
+$('rec').onclick = toggleRecord;
+$('play').onclick = playRecording;
+$('clear').onclick = () => { stopPlayback(); recording = []; localStorage.removeItem('piano.recording'); };
+$('metro').onclick = toggleMetro;
+$('bpm').oninput = e => { state.bpm = +e.target.value; $('bpmVal').textContent = state.bpm; };
+$('vol').oninput = e => { state.volume = e.target.value/100; applyMix(); saveSettings(); };
+$('rev').oninput = e => { state.reverb = e.target.value/100; applyMix(); saveSettings(); };
+
+$('overlay').addEventListener('pointerdown', () => { initAudio(); $('overlay').remove(); });
+window.addEventListener('blur', releaseAll);
+
+if (state.octave > maxOctave()) state.octave = maxOctave();
+buildPiano();
+draw();
+</script>
+</body>
+</html>
